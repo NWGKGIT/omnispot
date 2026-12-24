@@ -589,14 +589,7 @@ def cmd_start() -> None:
     subnet = pick_subnet()
 
     # Feed parameters to the root helper via stdin through pkexec.
-    stdin_data = "\n".join([
-        wifi,
-        ssid,
-        password,
-        mode,
-        channel,
-        subnet,
-    ]) + "\n"
+    stdin_data = f"{wifi}\n{ssid}\n{password}\n{mode}\n{channel}\n{subnet}\n"
 
     result = subprocess.run(
         ["pkexec", str(HELPER), "up"],
