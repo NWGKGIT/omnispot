@@ -6,6 +6,7 @@ Commands
     hotspot.py start               Turn the hotspot on
     hotspot.py stop                Turn the hotspot off
     hotspot.py set SSID PASS BAND  Save settings (BAND: any|2.4|5), restart if on
+    hotspot.py genpass             Generate a cryptographically random password
     hotspot.py setup               One-time root setup (installs helper + polkit)
     hotspot.py uninstall           Remove system files installed by setup
 
@@ -25,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -40,12 +42,18 @@ _config_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 CONFIG_DIR = _config_home / "omarchy" / "hotspot"
 SETTINGS = CONFIG_DIR / "settings.json"
 
-RUN_DIR = Path(os.environ.get("HOTSPOT_RUN", "/run/omnispot"))
+DEFAULT_RUN_DIR = Path("/run/omnispot")
+DEFAULT_HELPER = Path("/usr/local/bin/omnispot-helper")
+LOCK_FILE = Path("/run/omnispot.lock")
 
-HELPER = Path(os.environ.get(
-    "HOTSPOT_HELPER",
-    "/usr/local/bin/omnispot-helper",
-))
+# Never honor caller environment path overrides when executing as root.
+if os.geteuid() == 0:
+    RUN_DIR = DEFAULT_RUN_DIR
+    HELPER = DEFAULT_HELPER
+else:
+    RUN_DIR = Path(os.environ.get("HOTSPOT_RUN", str(DEFAULT_RUN_DIR)))
+    HELPER = Path(os.environ.get("HOTSPOT_HELPER", str(DEFAULT_HELPER)))
+
 POLKIT_RULE = Path("/etc/polkit-1/rules.d/49-omnispot.rules")
 NM_CONF = Path("/etc/NetworkManager/conf.d/omnispot.conf")
 
@@ -80,6 +88,47 @@ def respond_error(message: str) -> None:
 def run_quiet(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     """Run a command, capturing output, never raising on failure."""
     return subprocess.run(cmd, check=False, capture_output=True, text=True, **kwargs)
+
+
+def _split_nmcli(line: str) -> list[str]:
+    """Split a terse `nmcli -t` line on unescaped colons and unescape fields."""
+    fields: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    fields.append("".join(buf))
+    return fields
+
+
+def _atomic_write_root(path: Path, data: bytes, mode: int) -> None:
+    """Atomically install a root-owned file without following destination symlinks."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        try:
+            os.fchmod(fd, mode)
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 # ---------------------------------------------------------------------------
 # Subnet selection: 10.42.0.0/24 by default, with conflict resolution
@@ -146,7 +195,7 @@ def wifi_device() -> str:
     """Return the name of the first Wi-Fi device that is not the AP."""
     result = run_quiet(["nmcli", "-t", "-f", "DEVICE,TYPE", "device", "status"])
     for line in result.stdout.strip().splitlines():
-        parts = line.split(":")
+        parts = _split_nmcli(line)
         if len(parts) >= 2 and parts[1] == "wifi" and parts[0] != AP:
             return parts[0]
     return ""
@@ -163,9 +212,11 @@ def station_connection(dev: str) -> str:
     state_up = False
     for line in result.stdout.strip().splitlines():
         if line.startswith("GENERAL.STATE:"):
-            state_up = line.split(":")[1].strip().startswith("100")
+            parts = _split_nmcli(line)
+            state_up = len(parts) >= 2 and parts[1].strip().startswith("100")
         elif line.startswith("GENERAL.CONNECTION:") and state_up:
-            return line.split(":", 1)[1].strip()
+            parts = _split_nmcli(line)
+            return ":".join(parts[1:]).strip()
     return ""
 
 
@@ -176,8 +227,13 @@ def uplink_name() -> str:
         "connection", "show", "--active",
     ])
     for line in result.stdout.strip().splitlines():
-        parts = line.split(":")
-        if len(parts) >= 3 and parts[2] and parts[1] in ("802-3-ethernet", "802-11-wireless"):
+        parts = _split_nmcli(line)
+        if (
+            len(parts) >= 3
+            and parts[2]
+            and parts[2] != AP
+            and parts[1] in ("802-3-ethernet", "802-11-wireless")
+        ):
             return parts[0]
     return ""
 
@@ -186,25 +242,36 @@ def uplink_name() -> str:
 # ---------------------------------------------------------------------------
 
 def is_active() -> bool:
-    """True if hostapd is running (its PID file points to a live process)."""
+    """True if hostapd is running (its PID file points to a live hostapd process)."""
     pidfile = RUN_DIR / "hostapd.pid"
     try:
         pid = int(pidfile.read_text().strip())
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, OSError):
         return False
-    return Path(f"/proc/{pid}").is_dir()
+    if pid <= 0:
+        return False
+    comm_path = Path(f"/proc/{pid}/comm")
+    try:
+        return comm_path.read_text().strip() == "hostapd"
+    except OSError:
+        return False
 
 
 def stop_process(pidfile: Path, timeout: float = 5.0) -> None:
     """Send SIGTERM, wait up to *timeout* seconds, then SIGKILL."""
     try:
         pid = int(pidfile.read_text().strip())
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, OSError):
+        return
+    if pid <= 0:
+        pidfile.unlink(missing_ok=True)
         return
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         pidfile.unlink(missing_ok=True)
+        return
+    except PermissionError:
         return
 
     deadline = time.monotonic() + timeout
@@ -214,11 +281,13 @@ def stop_process(pidfile: Path, timeout: float = 5.0) -> None:
             time.sleep(0.1)
         except ProcessLookupError:
             break
+        except PermissionError:
+            return
     else:
         # Still alive after timeout: force kill.
         try:
             os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     pidfile.unlink(missing_ok=True)
 
@@ -234,11 +303,18 @@ def random_password(length: int = 12) -> str:
 
 
 def valid_ssid(ssid: str) -> bool:
+    if not isinstance(ssid, str):
+        return False
     encoded = ssid.encode("utf-8")
-    return 1 <= len(encoded) <= 32 and "\n" not in ssid
+    return (
+        1 <= len(encoded) <= 32
+        and not any(ord(c) < 32 or ord(c) == 127 for c in ssid)
+    )
 
 
 def valid_pass(password: str) -> bool:
+    if not isinstance(password, str):
+        return False
     return (
         8 <= len(password) <= 63
         and all(32 <= ord(c) < 127 for c in password)
@@ -257,34 +333,49 @@ def read_settings() -> dict:
 
 
 def write_settings(ssid: str, password: str, band: str) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    payload = {"ssid": ssid, "password": password, "band": band}
-    # Restrictive permissions: owner-only read/write.
-    fd = os.open(
-        SETTINGS,
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-        0o600,
-    )
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        os.write(fd, json.dumps(payload, indent=2).encode() + b"\n")
-    finally:
-        os.close(fd)
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
+    payload = {"ssid": ssid, "password": password, "band": band}
+    data = json.dumps(payload, indent=2).encode("utf-8") + b"\n"
+    # Atomic write with owner-only permissions so concurrent status polls
+    # never observe a truncated file and existing looser modes are tightened.
+    fd, tmp_name = tempfile.mkstemp(prefix=".settings.", dir=CONFIG_DIR)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, SETTINGS)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def ensure_settings() -> dict:
-    """Make sure a settings file exists; create with defaults if not."""
+    """Make sure a valid settings file exists; create or repair defaults if not."""
     settings = read_settings()
-    if settings.get("ssid") and settings.get("password"):
-        return settings
-    ssid = settings.get("ssid") or f"{os.uname().nodename} hotspot"
-    password = settings.get("password") or random_password()
-    band = settings.get("band", "any")
+    raw_ssid = settings.get("ssid")
+    raw_pass = settings.get("password")
+    raw_band = settings.get("band", "any")
+    if (
+        isinstance(raw_ssid, str)
+        and isinstance(raw_pass, str)
+        and valid_ssid(raw_ssid)
+        and valid_pass(raw_pass)
+        and raw_band in ("any", "2.4", "5")
+    ):
+        return {"ssid": raw_ssid, "password": raw_pass, "band": raw_band}
+
+    ssid = raw_ssid if isinstance(raw_ssid, str) and valid_ssid(raw_ssid) else f"{os.uname().nodename} hotspot"
     if not valid_ssid(ssid):
         ssid = "omarchy hotspot"
-    if not valid_pass(password):
-        password = random_password()
-    if band not in ("any", "2.4", "5"):
-        band = "any"
+    password = raw_pass if isinstance(raw_pass, str) and valid_pass(raw_pass) else random_password()
+    band = raw_band if raw_band in ("any", "2.4", "5") else "any"
     write_settings(ssid, password, band)
     return {"ssid": ssid, "password": password, "band": band}
 
@@ -305,11 +396,16 @@ def missing_tools() -> list[str]:
 
 
 def helper_installed() -> bool:
-    """True if the installed helper matches the bundled one and hostapd exists."""
+    """True if the installed helper matches the bundled one, has safe perms, and tools exist."""
     bundled = HERE / "omnispot-helper"
-    if not HELPER.exists() or not bundled.exists():
+    if not HELPER.exists() or not bundled.exists() or HELPER.is_symlink():
         return False
     try:
+        st = HELPER.stat()
+        if (st.st_mode & 0o022) != 0:
+            return False
+        if HELPER == DEFAULT_HELPER and (st.st_uid != 0 or not os.access(HELPER, os.X_OK)):
+            return False
         if HELPER.read_bytes() != bundled.read_bytes():
             return False
     except OSError:
@@ -430,10 +526,21 @@ def cmd_status() -> None:
     })
 
 
+def cmd_genpass() -> None:
+    respond_ok({"password": random_password()})
+
+
 def cmd_start() -> None:
     settings = ensure_settings()
     if not helper_installed():
         respond_error("Run setup first")
+
+    ssid = settings.get("ssid", "")
+    password = settings.get("password", "")
+    if not valid_ssid(ssid):
+        respond_error("Network name must be 1-32 characters")
+    if not valid_pass(password):
+        respond_error("Password must be 8-63 printable characters")
 
     wifi = wifi_device()
     if not wifi:
@@ -452,7 +559,7 @@ def cmd_start() -> None:
             line = line.strip()
             if line.startswith("channel"):
                 parts = line.split()
-                if len(parts) >= 2:
+                if len(parts) >= 2 and parts[1].isdigit():
                     channel = parts[1]
                 # Detect 5 GHz: frequency is in parentheses, e.g. "(5220 MHz)"
                 if "(" in line:
@@ -482,14 +589,7 @@ def cmd_start() -> None:
     subnet = pick_subnet()
 
     # Feed parameters to the root helper via stdin through pkexec.
-    stdin_data = "\n".join([
-        wifi,
-        settings.get("ssid", ""),
-        settings.get("password", ""),
-        mode,
-        channel,
-        subnet,
-    ]) + "\n"
+    stdin_data = f"{wifi}\n{ssid}\n{password}\n{mode}\n{channel}\n{subnet}\n"
 
     result = subprocess.run(
         ["pkexec", str(HELPER), "up"],
@@ -557,8 +657,23 @@ def cmd_set(args: list[str]) -> None:
     respond_ok()
 
 
+def polkit_rule_content(helper_path: Path = HELPER) -> str:
+    """Return the polkit rule restricting passwordless helper execution to local active admins."""
+    return textwrap.dedent(f"""\
+        // Lets local active admin users start/stop the omnispot.omarchy widget's hotspot.
+        polkit.addRule(function(action, subject) {{
+          if (action.id == "org.freedesktop.policykit.exec" &&
+              action.lookup("program") == {json.dumps(str(helper_path))} &&
+              subject.local && subject.active &&
+              (subject.isInGroup("wheel") || subject.isInGroup("sudo"))) {{
+            return polkit.Result.YES;
+          }}
+        }});
+    """)
+
+
 def cmd_setup() -> None:
-    # Check for hostapd before requesting root privileges:
+    # Check for required tools before requesting root privileges.
     missing = missing_tools()
     if missing:
         respond_error(
@@ -566,10 +681,10 @@ def cmd_setup() -> None:
             + ". Install them with your package manager, then run setup again."
         )
 
-    # If not root, re-exec through pkexec.
+    # If not root, re-exec through pkexec in isolated Python mode (-I).
     if os.geteuid() != 0:
         result = subprocess.run(
-            ["pkexec", sys.executable, str(Path(__file__).resolve()), "setup"],
+            ["pkexec", sys.executable, "-I", str(Path(__file__).resolve()), "setup"],
             check=False,
             capture_output=True,
             text=True,
@@ -601,39 +716,25 @@ def cmd_setup() -> None:
             + ". Install them with your package manager, then run setup again."
         )
 
-    # Install the helper.
+    # Install the helper atomically with root:root 0755 ownership.
     bundled_helper = HERE / "omnispot-helper"
-    if not bundled_helper.exists():
+    if not bundled_helper.exists() or bundled_helper.is_symlink():
         respond_error("Bundled helper not found")
 
-    HELPER.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(bundled_helper, HELPER)
-    HELPER.chmod(0o755)
+    _atomic_write_root(HELPER, bundled_helper.read_bytes(), 0o755)
 
     # NetworkManager: ignore the AP interface.
-    NM_CONF.parent.mkdir(parents=True, exist_ok=True)
-    NM_CONF.write_text(textwrap.dedent(f"""\
+    nm_content = textwrap.dedent(f"""\
         # The omnispot.omarchy widget runs hostapd on {AP} itself.
         [device-omnispot]
         match-device=interface-name:{AP}
         managed=0
-    """))
-    NM_CONF.chmod(0o644)
+    """)
+    _atomic_write_root(NM_CONF, nm_content.encode("utf-8"), 0o644)
     run_quiet(["nmcli", "general", "reload", "conf"])
 
-    # Polkit: let the logged-in user run the helper without a password.
-    POLKIT_RULE.parent.mkdir(parents=True, exist_ok=True)
-    POLKIT_RULE.write_text(textwrap.dedent(f"""\
-        // Lets local active users start/stop the omnispot.omarchy widget's hotspot.
-        polkit.addRule(function(action, subject) {{
-          if (action.id == "org.freedesktop.policykit.exec" &&
-              action.lookup("program") == "{HELPER}" &&
-              subject.local && subject.active) {{
-            return polkit.Result.YES;
-          }}
-        }});
-    """))
-    POLKIT_RULE.chmod(0o644)
+    # Polkit: let local active admin users run the helper without a password.
+    _atomic_write_root(POLKIT_RULE, polkit_rule_content(HELPER).encode("utf-8"), 0o644)
 
     respond_ok()
 
@@ -641,17 +742,18 @@ def cmd_setup() -> None:
 def cmd_uninstall() -> None:
     # Stop a running hotspot first.
     if is_active() and HELPER.exists():
+        stop_cmd = [str(HELPER), "down"] if os.geteuid() == 0 else ["pkexec", str(HELPER), "down"]
         subprocess.run(
-            ["pkexec", str(HELPER), "down"],
+            stop_cmd,
             check=False,
             capture_output=True,
             text=True,
         )
 
-    # If not root, re-exec through pkexec for the file removals.
+    # If not root, re-exec through pkexec in isolated Python mode (-I).
     if os.geteuid() != 0:
         result = subprocess.run(
-            ["pkexec", sys.executable, str(Path(__file__).resolve()), "uninstall"],
+            ["pkexec", sys.executable, "-I", str(Path(__file__).resolve()), "uninstall"],
             check=False,
             capture_output=True,
             text=True,
@@ -660,13 +762,17 @@ def cmd_uninstall() -> None:
         if stdout:
             print(stdout)
             sys.exit(0 if result.returncode == 0 else 1)
+        if result.returncode != 0:
+            err = result.stderr.strip().splitlines()
+            msg = err[-1] if err else "Uninstall failed"
+            respond_error(msg)
         respond_ok()
         return
 
     # --- Running as root from here. ---
     removed: list[str] = []
-    for path in [HELPER, POLKIT_RULE, NM_CONF]:
-        if path.exists():
+    for path in [HELPER, POLKIT_RULE, NM_CONF, LOCK_FILE]:
+        if path.exists() or path.is_symlink():
             path.unlink()
             removed.append(str(path))
 
@@ -688,6 +794,7 @@ COMMANDS = {
     "start": lambda args: cmd_start(),
     "stop": lambda args: cmd_stop(),
     "set": cmd_set,
+    "genpass": lambda args: cmd_genpass(),
     "setup": lambda args: cmd_setup(),
     "uninstall": lambda args: cmd_uninstall(),
 }
@@ -696,7 +803,7 @@ COMMANDS = {
 def main() -> None:
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
         respond_error(
-            "Usage: hotspot.py status|start|stop|set SSID PASSWORD BAND|setup|uninstall"
+            "Usage: hotspot.py status|start|stop|set SSID PASSWORD BAND|genpass|setup|uninstall"
         )
     COMMANDS[sys.argv[1]](sys.argv[2:])
 

@@ -1,4 +1,4 @@
-"""Tests for the hotspot.py backend.
+"""Tests for the hotspot.py backend and omnispot-helper validation.
 
 No root, Wi-Fi hardware, or running Omarchy shell needed. System commands
 are mocked with unittest.mock so every test runs in an isolated tmpdir.
@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import hotspot
@@ -77,6 +79,10 @@ class TestValidation:
         # 33 ASCII chars = 33 bytes > 32
         assert hotspot.valid_ssid("a" * 33) is False
         assert hotspot.valid_ssid("line\nbreak") is False
+        assert hotspot.valid_ssid("carriage\rreturn") is False
+        assert hotspot.valid_ssid("nul\x00byte") is False
+        assert hotspot.valid_ssid("del\x7fchar") is False
+        assert hotspot.valid_ssid(123) is False  # type: ignore[arg-type]
 
     def test_valid_password(self):
         assert hotspot.valid_pass("12345678") is True
@@ -87,6 +93,9 @@ class TestValidation:
         assert hotspot.valid_pass("short") is False
         assert hotspot.valid_pass("a" * 64) is False
         assert hotspot.valid_pass("") is False
+        assert hotspot.valid_pass("nonasciié123") is False
+        assert hotspot.valid_pass("tab\tpassword") is False
+        assert hotspot.valid_pass(12345678) is False  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -100,9 +109,29 @@ class TestSettings:
         assert settings["band"] == "any"
         assert settings["ssid"].endswith("hotspot")
 
-        # Verify file permissions (owner-only).
+        # Verify file and directory permissions (owner-only).
+        mode = oct(isolated_env["settings"].stat().st_mode)[-3:]
+        dir_mode = oct(isolated_env["config_dir"].stat().st_mode)[-3:]
+        assert mode == "600"
+        assert dir_mode == "700"
+
+    def test_tightens_existing_loose_permissions(self, isolated_env):
+        isolated_env["settings"].write_text('{"ssid":"Old","password":"oldpassword","band":"any"}')
+        os.chmod(isolated_env["settings"], 0o644)
+        hotspot.write_settings("TightNet", "tightpass123", "5")
         mode = oct(isolated_env["settings"].stat().st_mode)[-3:]
         assert mode == "600"
+
+    def test_repairs_invalid_settings_on_ensure(self, isolated_env):
+        isolated_env["settings"].write_text(json.dumps({
+            "ssid": "Bad\nSSID",
+            "password": "short",
+            "band": "invalid",
+        }))
+        settings = hotspot.ensure_settings()
+        assert hotspot.valid_ssid(settings["ssid"])
+        assert hotspot.valid_pass(settings["password"])
+        assert settings["band"] == "any"
 
     def test_reads_existing(self, isolated_env, write_settings):
         write_settings(ssid="Existing", password="mypass12345", band="5")
@@ -125,6 +154,34 @@ class TestSettings:
         isolated_env["settings"].unlink(missing_ok=True)
         settings = hotspot.read_settings()
         assert settings == {}
+
+
+# ---------------------------------------------------------------------------
+# NetworkManager parsing (including escaped colons)
+# ---------------------------------------------------------------------------
+
+class TestNmcliParsing:
+    def test_split_nmcli_escaped_colons(self):
+        assert hotspot._split_nmcli(r"Home\:5G:802-11-wireless:wlo1") == [
+            "Home:5G", "802-11-wireless", "wlo1",
+        ]
+        assert hotspot._split_nmcli(r"A\\B\:C:wifi") == [r"A\B:C", "wifi"]
+
+    def test_uplink_name_handles_escaped_colons_and_skips_ap(self):
+        out = (
+            "Hotspot:802-11-wireless:ap0\n"
+            r"Office\:5G:802-11-wireless:wlo1" + "\n"
+        )
+        with patch("hotspot.run_quiet", return_value=MagicMock(stdout=out, returncode=0)):
+            assert hotspot.uplink_name() == "Office:5G"
+
+    def test_station_connection_unescapes_colons(self):
+        out = (
+            "GENERAL.STATE:100 (connected)\n"
+            r"GENERAL.CONNECTION:Home\:5G" + "\n"
+        )
+        with patch("hotspot.run_quiet", return_value=MagicMock(stdout=out, returncode=0)):
+            assert hotspot.station_connection("wlo1") == "Home:5G"
 
 
 # ---------------------------------------------------------------------------
@@ -153,15 +210,26 @@ class TestJsonOutput:
 # ---------------------------------------------------------------------------
 
 class TestProcessManagement:
-    def test_is_active_with_running_pid(self, isolated_env):
-        # Use our own PID: we know we are running.
+    def test_is_active_with_hostapd_pid(self, isolated_env):
         pidfile = isolated_env["run_dir"] / "hostapd.pid"
         pidfile.write_text(str(os.getpid()))
-        assert hotspot.is_active() is True
+        with patch.object(Path, "read_text", side_effect=[str(os.getpid()), "hostapd\n"]):
+            assert hotspot.is_active() is True
+
+    def test_is_active_rejects_recycled_non_hostapd_pid(self, isolated_env):
+        pidfile = isolated_env["run_dir"] / "hostapd.pid"
+        pidfile.write_text(str(os.getpid()))
+        # Our own process comm is python/pytest, not hostapd.
+        assert hotspot.is_active() is False
 
     def test_is_active_with_stale_pid(self, isolated_env):
         pidfile = isolated_env["run_dir"] / "hostapd.pid"
         pidfile.write_text("999999999")
+        assert hotspot.is_active() is False
+
+    def test_is_active_rejects_non_positive_pid(self, isolated_env):
+        pidfile = isolated_env["run_dir"] / "hostapd.pid"
+        pidfile.write_text("-1")
         assert hotspot.is_active() is False
 
     def test_is_active_no_pidfile(self, isolated_env):
@@ -179,7 +247,7 @@ class TestProcessManagement:
 
 
 # ---------------------------------------------------------------------------
-# Helper detection
+# Helper detection & polkit rule
 # ---------------------------------------------------------------------------
 
 class TestHelperDetection:
@@ -190,8 +258,22 @@ class TestHelperDetection:
         bundled = hotspot.HERE / "omnispot-helper"
         if bundled.exists():
             isolated_env["helper"].write_bytes(bundled.read_bytes())
+            os.chmod(isolated_env["helper"], 0o755)
             with patch("shutil.which", return_value="/usr/bin/hostapd"):
                 assert hotspot.helper_installed() is True
+
+    def test_rejects_world_writable_helper(self, isolated_env):
+        bundled = hotspot.HERE / "omnispot-helper"
+        isolated_env["helper"].write_bytes(bundled.read_bytes())
+        os.chmod(isolated_env["helper"], 0o777)
+        with patch("shutil.which", return_value="/usr/bin/hostapd"):
+            assert hotspot.helper_installed() is False
+
+    def test_rejects_symlink_helper(self, isolated_env):
+        bundled = hotspot.HERE / "omnispot-helper"
+        isolated_env["helper"].symlink_to(bundled)
+        with patch("shutil.which", return_value="/usr/bin/hostapd"):
+            assert hotspot.helper_installed() is False
 
     def test_installed_but_different(self, isolated_env):
         bundled = hotspot.HERE / "omnispot-helper"
@@ -206,6 +288,12 @@ class TestHelperDetection:
             isolated_env["helper"].write_bytes(bundled.read_bytes())
             with patch("shutil.which", return_value=None):
                 assert hotspot.helper_installed() is False
+
+    def test_polkit_rule_requires_admin_group(self):
+        rule = hotspot.polkit_rule_content(Path("/usr/local/bin/omnispot-helper"))
+        assert 'subject.isInGroup("wheel")' in rule
+        assert 'subject.isInGroup("sudo")' in rule
+        assert 'action.lookup("program") == "/usr/local/bin/omnispot-helper"' in rule
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +365,17 @@ class TestRandomPassword:
             for ch in "0OlI1":
                 assert ch not in pw
 
+    def test_cmd_genpass_outputs_valid_password(self):
+        with patch("hotspot.respond_ok", side_effect=SystemExit(0)) as mock_ok:
+            try:
+                hotspot.cmd_genpass()
+            except SystemExit:
+                pass
+            mock_ok.assert_called_once()
+            pw = mock_ok.call_args[0][0]["password"]
+            assert len(pw) == 12
+            assert hotspot.valid_pass(pw)
+
 
 # ---------------------------------------------------------------------------
 # Regulatory country and 5 GHz channel selection
@@ -346,7 +445,6 @@ class TestCommandLogic:
                 assert "regulatory restriction" in err_msg
 
 
-
 class TestStartGuards:
     def _start(self, **extra):
         patches = {"hotspot.helper_installed": True, "hotspot.wifi_device": "wlo1"}
@@ -379,3 +477,56 @@ class TestSetViaEnvironment:
             hotspot.cmd_set(["2.4"])
         s = hotspot.read_settings()
         assert (s["ssid"], s["password"], s["band"]) == ("EnvNet", "envpassword1", "2.4")
+
+
+# ---------------------------------------------------------------------------
+# omnispot-helper bash validation tests
+# ---------------------------------------------------------------------------
+
+class TestHelperValidation:
+    HELPER_PATH = Path(__file__).resolve().parent.parent / "omnispot-helper"
+
+    def _validate(self, dev: str, ssid: str, password: str, mode: str, chan: str, subnet: str):
+        # Load functions from omnispot-helper without executing its trailing `case`.
+        script = "\n".join(self.HELPER_PATH.read_text().splitlines()[:-5])
+        runner = (
+            f"{script}\n"
+            'validate_inputs "$1" "$2" "$3" "$4" "$5" "$6"\n'
+        )
+        return subprocess.run(
+            ["bash", "-c", runner, "_", dev, ssid, password, mode, chan, subnet],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_accepts_valid_inputs_including_utf8_ssid(self):
+        res = self._validate("wlo1", "Café Net", "validpass123!", "g", "6", "10.42.0.0/24")
+        assert res.returncode == 0, res.stderr
+
+    def test_accepts_5ghz_channel(self):
+        res = self._validate("wl-usb_0", "MyAP", "validpass123!", "a", "149", "10.43.0.0/24")
+        assert res.returncode == 0, res.stderr
+
+    def test_rejects_arbitrary_subnet(self):
+        for bad_net in ("192.168.1.0/24", "8.8.8.0/24", "1/2.3.4.0/24", "10.0.0.0/24"):
+            res = self._validate("wlo1", "MyAP", "validpass123!", "g", "6", bad_net)
+            assert res.returncode != 0, f"Should reject {bad_net}"
+
+    def test_rejects_invalid_device(self):
+        for bad_dev in ("-wlo1", "../eth0", "wlo1;id", ""):
+            res = self._validate(bad_dev, "MyAP", "validpass123!", "g", "6", "10.42.0.0/24")
+            assert res.returncode != 0, f"Should reject {bad_dev}"
+
+    def test_rejects_out_of_range_channel(self):
+        for mode, bad_ch in (("g", "0"), ("g", "06"), ("g", "36"), ("a", "6"), ("a", "999")):
+            res = self._validate("wlo1", "MyAP", "validpass123!", mode, bad_ch, "10.42.0.0/24")
+            assert res.returncode != 0, f"Should reject {mode}/{bad_ch}"
+
+    def test_rejects_control_chars_in_ssid(self):
+        res = self._validate("wlo1", "Bad\rSSID", "validpass123!", "g", "6", "10.42.0.0/24")
+        assert res.returncode != 0
+
+    def test_rejects_non_ascii_password(self):
+        res = self._validate("wlo1", "MyAP", "passwörd123", "g", "6", "10.42.0.0/24")
+        assert res.returncode != 0

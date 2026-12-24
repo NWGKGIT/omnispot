@@ -40,11 +40,13 @@ The backend coordinates system detection and configuration logic:
 ## Privileged Helper (`omnispot-helper`)
 
 The root helper manages the virtual wireless interface and packet routing:
-- Creates a virtual access point interface (`ap0`) on the wireless card.
-- Launches `hostapd` for WPA2 access point services.
-- Starts `dnsmasq` for lightweight DHCP and DNS addressing on the chosen subnet.
-- Configures iptables rules for NAT and masquerading to upstream connections.
-- Safely performs teardown during deactivation (terminating processes and cleaning iptables rules and virtual interfaces).
+- Serializes operations with an exclusive lock (`/run/omnispot.lock`) and pins `PATH`/`LC_ALL`.
+- Strictly validates device name, channel range, credentials, and restricts subnets to the helper's dedicated private `/24` pool.
+- Creates a virtual access point interface (`ap0`) on the wireless card and disables IPv6 on it.
+- Launches `hostapd` for WPA2-AES (CCMP) access point services.
+- Starts `dnsmasq` (`--no-hosts --bogus-priv --domain-needed`) for lightweight DHCP and DNS addressing on the chosen subnet.
+- Configures dedicated iptables chains (`OMNISPOT_IN`, `OMNISPOT_FWD`, `OMNISPOT_NAT`) that explicitly drop non-DNS/DHCP host input on `ap0` and reject forwarding to private/internal/VPN/link-local subnets (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `127.0.0.0/8`).
+- Safely performs teardown during deactivation (terminating verified processes, flushing/removing custom iptables chains, clearing runtime credentials/leases, and deleting the virtual interface).
 
 ## Polling Strategy
 
@@ -57,7 +59,7 @@ HotspotState employs an adaptive polling interval to minimize overhead:
 | Path | Purpose |
 |------|---------|
 | `/usr/local/bin/omnispot-helper` | Privileged helper script |
-| `/etc/polkit-1/rules.d/49-omnispot.rules` | Polkit authorization for local active users |
+| `/etc/polkit-1/rules.d/49-omnispot.rules` | Polkit authorization for local active admin users (`wheel`/`sudo`) |
 | `/etc/NetworkManager/conf.d/omnispot.conf` | Prevents NetworkManager from interfering with `ap0` |
 
 ## Hardware Compatibility
