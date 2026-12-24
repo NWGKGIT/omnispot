@@ -22,22 +22,48 @@ KeyboardPanel {
   readonly property var shown: draft || {ssid: root.status.ssid || "", password: root.status.password || "", band: root.status.band || "any"}
   readonly property bool dirty: draft !== null &&
     (draft.ssid !== root.status.ssid || draft.password !== root.status.password || draft.band !== root.status.band)
+
+  function utf8ByteLength(str) {
+    var bytes = 0
+    for (var i = 0; i < str.length; i++) {
+      var code = str.charCodeAt(i)
+      if (code < 0x80) bytes += 1
+      else if (code < 0x800) bytes += 2
+      else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < str.length) {
+        bytes += 4
+        i++
+      } else bytes += 3
+    }
+    return bytes
+  }
+
+  function hasControlChars(str) {
+    for (var i = 0; i < str.length; i++) {
+      var code = str.charCodeAt(i)
+      if (code < 32 || code === 127) return true
+    }
+    return false
+  }
+
+  function isPrintableAscii(str) {
+    for (var i = 0; i < str.length; i++) {
+      var code = str.charCodeAt(i)
+      if (code < 32 || code >= 127) return false
+    }
+    return true
+  }
+
   readonly property string draftError: !dirty ? "" :
-    (shown.ssid.length < 1 || shown.ssid.length > 32) ? "Network name must be 1-32 characters" :
-    (shown.password.length < 8 || shown.password.length > 63) ? "Password must be 8-63 characters" : ""
+    (utf8ByteLength(shown.ssid) < 1 || utf8ByteLength(shown.ssid) > 32 || hasControlChars(shown.ssid))
+      ? "Network name must be 1-32 bytes" :
+    (shown.password.length < 8 || shown.password.length > 63 || !isPrintableAscii(shown.password))
+      ? "Password must be 8-63 printable ASCII characters" : ""
 
   function edit(key, value) {
     if (root.state && root.state.error !== "") root.state.clearError()
     var next = {ssid: shown.ssid, password: shown.password, band: shown.band}
     next[key] = value
     draft = next
-  }
-
-  function randomPassword() {
-    var chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
-    var out = ""
-    for (var i = 0; i < 12; i++) out += chars.charAt(Math.floor(Math.random() * chars.length))
-    return out
   }
 
   function heroMeta() {
@@ -57,6 +83,9 @@ KeyboardPanel {
       return bar.switchPanelFrom(root.owner || root, direction)
     return false
   }
+
+  // Hide revealed password whenever the panel closes so it isn't left exposed.
+  onOpenChanged: if (!open) root.showPassword = false
 
   focusTarget: keyCatcher
   contentWidth: fittedContentWidth(Style.space(360))
@@ -78,11 +107,15 @@ KeyboardPanel {
       anchors.right: parent.right
       spacing: Style.space(12)
 
-    // A successful save means the profile now matches the fields.
+    // Only clear unsaved draft edits after a successful save (not start/stop).
     Connections {
       target: root.state
-      function onBusyChanged() {
-        if (!root.state.busy && root.state.error === "") root.draft = null
+      function onSaved() {
+        root.draft = null
+      }
+      function onPasswordGenerated(password) {
+        root.edit("password", password)
+        root.showPassword = true
       }
     }
 
@@ -120,6 +153,7 @@ KeyboardPanel {
       Text {
         Layout.fillWidth: true
         text: root.state ? root.state.error : ""
+        textFormat: Text.PlainText
         color: root.urgent
         font.family: root.fontFamily
         wrapMode: Text.WordWrap
@@ -139,6 +173,7 @@ KeyboardPanel {
       Text {
         Layout.fillWidth: true
         text: "The hotspot needs a one-time admin setup. It installs a small helper. Requires hostapd (install with 'sudo pacman -S hostapd' if missing)."
+        textFormat: Text.PlainText
         color: root.dim
         font.family: root.fontFamily
         wrapMode: Text.WordWrap
@@ -192,7 +227,7 @@ KeyboardPanel {
         iconText: "󰑐"
         tooltipText: "Generate a new password"
         foreground: root.foreground
-        onClicked: { root.edit("password", root.randomPassword()); root.showPassword = true }
+        onClicked: if (root.state) root.state.generatePassword()
       }
     }
 
@@ -211,6 +246,7 @@ KeyboardPanel {
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
         text: "While connected to " + (root.status.station || "Wi-Fi") + ", the hotspot uses that network's band. Your choice applies when Wi-Fi is disconnected."
+        textFormat: Text.PlainText
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
@@ -239,6 +275,7 @@ KeyboardPanel {
       Text {
         Layout.fillWidth: true
         text: root.draftError || (root.status.on ? "Saving restarts the hotspot" : "")
+        textFormat: Text.PlainText
         color: root.draftError ? root.urgent : root.dim
         font.family: root.fontFamily
         wrapMode: Text.WordWrap
@@ -274,6 +311,7 @@ KeyboardPanel {
     Text {
       visible: root.status.on && root.clientCount === 0
       text: "No devices connected"
+      textFormat: Text.PlainText
       color: root.dim
       font.family: root.fontFamily
     }
@@ -285,12 +323,14 @@ KeyboardPanel {
         Text {
           Layout.fillWidth: true
           text: modelData.name || modelData.mac
+          textFormat: Text.PlainText
           color: root.foreground
           font.family: root.fontFamily
           elide: Text.ElideRight
         }
         Text {
           text: modelData.ip
+          textFormat: Text.PlainText
           color: root.dim
           font.family: root.fontFamily
         }

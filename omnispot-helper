@@ -6,22 +6,97 @@
 #   up    reads wifi-dev, ssid, password, hw-mode (g|a), channel, subnet from stdin
 #   down  tears everything down
 set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
 AP=ap0
 RUN=/run/omnispot
+LOCK=/run/omnispot.lock
+IN_CHAIN=OMNISPOT_IN
+FWD_CHAIN=OMNISPOT_FWD
+NAT_CHAIN=OMNISPOT_NAT
 
-fw() {
-  local net=$1 action=$2
-  iptables -w "$action" INPUT -i "$AP" -p udp -m multiport --dports 53,67 -j ACCEPT
-  iptables -w "$action" INPUT -i "$AP" -p tcp --dport 53 -j ACCEPT
-  iptables -w "$action" FORWARD -i "$AP" -j ACCEPT
-  iptables -w "$action" FORWARD -o "$AP" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-  iptables -w -t nat "$action" POSTROUTING -s "$net" ! -o "$AP" -j MASQUERADE
+# Block forwarding from hotspot clients to private/internal/VPN/link-local
+# networks so connected devices only get internet access, not LAN/VPN access.
+BLOCKED_DESTS=(
+  10.0.0.0/8
+  172.16.0.0/12
+  192.168.0.0/16
+  100.64.0.0/10
+  169.254.0.0/16
+  127.0.0.0/8
+)
+
+bad() { echo "$*" >&2; exit 1; }
+
+acquire_lock() {
+  exec 9>"$LOCK" || bad "Could not open lock file"
+  flock -w 10 9 || bad "Another hotspot operation is in progress"
+}
+
+fw_down() {
+  # Remove dedicated chains (current format).
+  while iptables -w -D INPUT -i "$AP" -j "$IN_CHAIN" 2>/dev/null; do :; done
+  iptables -w -F "$IN_CHAIN" 2>/dev/null
+  iptables -w -X "$IN_CHAIN" 2>/dev/null
+
+  while iptables -w -D FORWARD -i "$AP" -j "$FWD_CHAIN" 2>/dev/null; do :; done
+  while iptables -w -D FORWARD -o "$AP" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+  iptables -w -F "$FWD_CHAIN" 2>/dev/null
+  iptables -w -X "$FWD_CHAIN" 2>/dev/null
+
+  while iptables -w -t nat -D POSTROUTING -j "$NAT_CHAIN" 2>/dev/null; do :; done
+  iptables -w -t nat -F "$NAT_CHAIN" 2>/dev/null
+  iptables -w -t nat -X "$NAT_CHAIN" 2>/dev/null
+
+  # Legacy cleanup for rules created by earlier versions.
+  if [ -f "$RUN/subnet" ]; then
+    local old_net
+    old_net=$(cat "$RUN/subnet")
+    iptables -w -t nat -D POSTROUTING -s "$old_net" ! -o "$AP" -j MASQUERADE 2>/dev/null
+    rm -f "$RUN/subnet"
+  fi
+  iptables -w -D INPUT -i "$AP" -j ACCEPT 2>/dev/null
+  iptables -w -D INPUT -i "$AP" -p udp -m multiport --dports 53,67 -j ACCEPT 2>/dev/null
+  iptables -w -D INPUT -i "$AP" -p tcp --dport 53 -j ACCEPT 2>/dev/null
+  iptables -w -D FORWARD -i "$AP" -j ACCEPT 2>/dev/null
+}
+
+fw_up() {
+  local net=$1 dest
+  fw_down
+
+  # Host isolation: allow only DNS/DHCP and established return traffic on ap0,
+  # and explicitly drop everything else even if no host firewall is enabled.
+  iptables -w -N "$IN_CHAIN" || return 1
+  iptables -w -A "$IN_CHAIN" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || return 1
+  iptables -w -A "$IN_CHAIN" -p udp -m multiport --dports 53,67 -j ACCEPT || return 1
+  iptables -w -A "$IN_CHAIN" -p tcp --dport 53 -j ACCEPT || return 1
+  iptables -w -A "$IN_CHAIN" -j DROP || return 1
+  iptables -w -I INPUT -i "$AP" -j "$IN_CHAIN" || return 1
+
+  # Internet forwarding: reject traffic destined for internal/VPN/LAN subnets.
+  iptables -w -N "$FWD_CHAIN" || return 1
+  for dest in "${BLOCKED_DESTS[@]}"; do
+    iptables -w -A "$FWD_CHAIN" -d "$dest" -j REJECT --reject-with icmp-net-prohibited || return 1
+  done
+  iptables -w -A "$FWD_CHAIN" -j ACCEPT || return 1
+  iptables -w -I FORWARD -o "$AP" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || return 1
+  iptables -w -I FORWARD -i "$AP" -j "$FWD_CHAIN" || return 1
+
+  # NAT outbound traffic from the hotspot subnet.
+  iptables -w -t nat -N "$NAT_CHAIN" || return 1
+  iptables -w -t nat -A "$NAT_CHAIN" -s "$net" ! -o "$AP" -j MASQUERADE || return 1
+  iptables -w -t nat -I POSTROUTING -j "$NAT_CHAIN" || return 1
 }
 
 down() {
   for p in hostapd dnsmasq; do
     if [ -f "$RUN/$p.pid" ]; then
       pid=$(cat "$RUN/$p.pid")
+      case "$pid" in
+        ''|*[!0-9]*) rm -f "$RUN/$p.pid"; continue ;;
+      esac
       # Only touch the process if the PID still belongs to the right program.
       case "$(cat "/proc/$pid/comm" 2>/dev/null)" in
         "$p") ;;
@@ -41,42 +116,60 @@ down() {
     sysctl -qw net.ipv4.ip_forward="$(cat "$RUN/ip_forward")" 2>/dev/null
     rm -f "$RUN/ip_forward"
   fi
-  if [ -f "$RUN/subnet" ]; then
-    fw "$(cat "$RUN/subnet")" -D 2>/dev/null
-    rm -f "$RUN/subnet"
-  else
-    iptables -w -D INPUT -i "$AP" -j ACCEPT 2>/dev/null
-    iptables -w -D INPUT -i "$AP" -p udp -m multiport --dports 53,67 -j ACCEPT 2>/dev/null
-    iptables -w -D INPUT -i "$AP" -p tcp --dport 53 -j ACCEPT 2>/dev/null
-    iptables -w -D FORWARD -i "$AP" -j ACCEPT 2>/dev/null
-    iptables -w -D FORWARD -o "$AP" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
-  fi
+  fw_down
+  rm -f "$RUN/hostapd.conf" "$RUN/leases"
   [ -e "/sys/class/net/$AP" ] && iw dev "$AP" del
   return 0
 }
 
-bad() { echo "$*" >&2; exit 1; }
 fail() { echo "$*" >&2; down; exit 1; }
+
+validate_inputs() {
+  local dev=$1 ssid=$2 pass=$3 mode=$4 chan=$5 subnet=$6
+  local n_ssid n_pass
+
+  # Everything here ends up in a root-owned config or network command, so validate strictly.
+  case "$dev" in
+    ''|-*|*[!a-zA-Z0-9_-]*) bad "Invalid Wi-Fi device" ;;
+  esac
+  case "$mode" in g|a) ;; *) bad "Invalid band" ;; esac
+  case "$chan" in
+    ''|0*|*[!0-9]*) bad "Invalid channel" ;;
+  esac
+  if [ "$mode" = "g" ]; then
+    [ "$chan" -ge 1 ] && [ "$chan" -le 14 ] || bad "Invalid channel"
+  else
+    [ "$chan" -ge 32 ] && [ "$chan" -le 177 ] || bad "Invalid channel"
+  fi
+
+  # Restrict subnets to the helper's dedicated private /24 pool to prevent
+  # unprivileged callers from hijacking arbitrary host or LAN/VPN routes.
+  case "$subnet" in
+    10.42.0.0/24|10.42.1.0/24|10.42.2.0/24|10.43.0.0/24|10.42.99.0/24) ;;
+    *) bad "Invalid subnet" ;;
+  esac
+
+  n_ssid=$(printf %s "$ssid" | wc -c)
+  [ "$n_ssid" -ge 1 ] && [ "$n_ssid" -le 32 ] || bad "Network name must be 1-32 characters"
+  case "$ssid" in
+    *[[:cntrl:]]*) bad "Network name contains invalid control characters" ;;
+  esac
+
+  n_pass=$(printf %s "$pass" | wc -c)
+  [ "$n_pass" -ge 8 ] && [ "$n_pass" -le 63 ] || bad "Password must be 8-63 characters"
+  if [ -n "${pass//[ -~]/}" ]; then
+    bad "Password must contain only printable ASCII characters"
+  fi
+}
 
 up() {
   IFS= read -r dev; IFS= read -r ssid; IFS= read -r pass
   IFS= read -r mode; IFS= read -r chan; IFS= read -r subnet
-  # Everything here ends up in a root-owned config, so validate first.
-  case "$dev" in ''|*[!a-zA-Z0-9]*) bad "Invalid Wi-Fi device" ;; esac
-  case "$mode" in g|a) ;; *) bad "Invalid band" ;; esac
-  case "$chan" in ''|*[!0-9]*) bad "Invalid channel" ;; esac
-  case "$subnet" in
-    [0-9]*.[0-9]*.[0-9]*.0/24) ;;
-    *) bad "Invalid subnet" ;;
-  esac
-  case "$subnet" in *[!0-9./]*) bad "Invalid subnet" ;; esac
-  n=$(printf %s "$ssid" | wc -c)
-  [ "$n" -ge 1 ] && [ "$n" -le 32 ] || bad "Network name must be 1-32 characters"
-  [ ${#pass} -ge 8 ] && [ ${#pass} -le 63 ] || bad "Password must be 8-63 characters"
+
+  validate_inputs "$dev" "$ssid" "$pass" "$mode" "$chan" "$subnet"
   [ -d "/sys/class/net/$dev/wireless" ] || bad "$dev is not a Wi-Fi device"
 
-  # Validate and derive subnet components.
-  # subnet looks like "10.42.0.0/24": extract the first three octets.
+  # Extract the first three octets from e.g. "10.42.0.0/24".
   NET=$(echo "$subnet" | cut -d/ -f1 | cut -d. -f1-3)
 
   down
@@ -89,6 +182,8 @@ up() {
   mid=${mac#*:}; mid=${mid%:*}
   iw dev "$dev" interface add "$AP" type __ap addr "$first:$mid:$last" || fail "Could not create $AP"
   nmcli device set "$AP" managed no >/dev/null 2>&1
+  # Disable IPv6 on ap0 so hotspot clients cannot reach link-local IPv6 services.
+  sysctl -qw "net.ipv6.conf.$AP.disable_ipv6=1" 2>/dev/null
 
   (umask 077; cat >"$RUN/hostapd.conf" <<CONF
 interface=$AP
@@ -113,10 +208,11 @@ CONF
   }
 
   ip addr flush dev "$AP"
-  ip addr add "$NET.1/24" dev "$AP"
-  ip link set "$AP" up
+  ip addr add "$NET.1/24" dev "$AP" || fail "Could not configure IP address on $AP"
+  ip link set "$AP" up || fail "Could not bring up $AP"
 
   dnsmasq --conf-file=/dev/null --interface="$AP" --bind-interfaces \
+    --no-hosts --bogus-priv --domain-needed \
     --listen-address="$NET.1" --dhcp-range="$NET.10,$NET.254,255.255.255.0,12h" \
     --dhcp-option=option:router,"$NET.1" --dhcp-option=option:dns-server,"$NET.1" \
     --dhcp-leasefile="$RUN/leases" --pid-file="$RUN/dnsmasq.pid" ||
@@ -125,11 +221,11 @@ CONF
   [ -f "$RUN/ip_forward" ] || sysctl -n net.ipv4.ip_forward > "$RUN/ip_forward"
   sysctl -qw net.ipv4.ip_forward=1
   echo "$subnet" > "$RUN/subnet"
-  fw "$subnet" -I || fail "Could not set up firewall rules"
+  fw_up "$subnet" || fail "Could not set up firewall rules"
 }
 
 case "${1-}" in
-  up) up ;;
-  down) down ;;
+  up) acquire_lock; up ;;
+  down) acquire_lock; down ;;
   *) echo "usage: $0 up|down" >&2; exit 2 ;;
 esac

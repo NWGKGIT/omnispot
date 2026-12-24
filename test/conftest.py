@@ -33,6 +33,7 @@ def isolated_env(tmp_path: Path):
         "hotspot.CONFIG_DIR": config_dir,
         "hotspot.SETTINGS": config_dir / "settings.json",
         "hotspot.RUN_DIR": run_dir,
+        "hotspot.LOCK_FILE": tmp_path / "omnispot.lock",
         "hotspot.HELPER": helper,
         "hotspot.POLKIT_RULE": tmp_path / "polkit.rules",
         "hotspot.NM_CONF": tmp_path / "nm.conf",
